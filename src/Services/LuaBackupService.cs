@@ -100,16 +100,16 @@ public sealed class LuaBackupService
     public async Task<LuaBackupDocument?> ReadBackupAsync(string filePath, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+        if (!TryGetBackupFile(filePath, out string backupPath))
         {
             return null;
         }
 
-        string raw = await File.ReadAllTextAsync(filePath, cancellationToken).ConfigureAwait(false);
-        ParsedBackup parsed = ParseBackup(filePath, raw);
+        string raw = await File.ReadAllTextAsync(backupPath, cancellationToken).ConfigureAwait(false);
+        ParsedBackup parsed = ParseBackup(backupPath, raw);
         var entry = BuildEntry(
-            filePath,
-            Path.GetFileName(filePath),
+            backupPath,
+            Path.GetFileName(backupPath),
             parsed.BackupUtc,
             parsed.ElementId,
             parsed.ElementDisplayName,
@@ -125,9 +125,9 @@ public sealed class LuaBackupService
     public Task DeleteBackupAsync(string filePath, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (!string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath))
+        if (TryGetBackupFile(filePath, out string backupPath))
         {
-            File.Delete(filePath);
+            File.Delete(backupPath);
         }
 
         return Task.CompletedTask;
@@ -179,16 +179,54 @@ public sealed class LuaBackupService
         foreach (LuaBackupEntry backup in backups)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!File.Exists(backup.FilePath))
+            if (!TryGetBackupFile(backup.FilePath, out string backupPath))
             {
                 continue;
             }
 
-            File.Delete(backup.FilePath);
+            File.Delete(backupPath);
             deleted++;
         }
 
         return deleted;
+    }
+
+    private bool TryGetBackupFile(string filePath, out string backupPath)
+    {
+        backupPath = string.Empty;
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return false;
+        }
+
+        try
+        {
+            string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(_backupDirectoryPath));
+            string candidate = Path.GetFullPath(filePath);
+            string name = Path.GetFileName(candidate);
+
+            // Compare the entire parent, not a prefix; Windows directories can be case-sensitive.
+            if (!string.Equals(Path.GetDirectoryName(candidate), root, StringComparison.Ordinal) ||
+                !string.Equals(Path.GetExtension(name), ".bak", StringComparison.OrdinalIgnoreCase) ||
+                name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            {
+                return false;
+            }
+
+            // Do not follow a linked child. This validation is not atomic with the subsequent I/O.
+            FileAttributes attributes = File.GetAttributes(candidate);
+            if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Device)) != 0)
+            {
+                return false;
+            }
+
+            backupPath = candidate;
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     private static LuaBackupEntry BuildEntry(
